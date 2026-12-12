@@ -119,6 +119,8 @@ def limpiar(texto):
 def leer(texto, evaluar=True):
     """Convierte un texto como '3x^2 + 1' en una expresión de SymPy."""
     t = limpiar(texto)
+    # Elimina encabezados accidentales que a veces devuelve el OCR.
+    t = re.sub(r"^\s*(?:write|answer|exercise|transcription)\s*[:：-]?\s*", "", t)
     if len(t) > 200:
         raise ErrorDeEjercicio("El ejercicio es demasiado largo.")
     if "=" in t:
@@ -224,12 +226,17 @@ def pedir_a_la_ia(bytes_imagen):
     imagen_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
 
     instruccion = (
-        "Transcribe el ejercicio matemático más destacado de la imagen en una sola línea. "
-        "Conserva exactamente números, signos, paréntesis, fracciones, exponentes y ecuaciones. "
-        "Escribe potencias con ^, multiplicaciones con *, raíces como sqrt(...), usa = "
-        "para ecuaciones y separa datos estadísticos con comas. Si hay varios ejercicios, "
-        "transcribe solo el primero. No lo resuelvas ni expliques. Si algo es ilegible, "
-        "indícalo con [?] en vez de inventarlo. Devuelve solo la transcripción."
+        "Lee la imagen y devuelve ÚNICAMENTE el ejercicio matemático, sin explicaciones, "
+        "sin frases introductorias, sin inglés, sin Markdown y sin la palabra 'write'. "
+        "Usa texto plano: potencias con ^, multiplicación con *, división con /, "
+        "raíces como sqrt(...), y fracciones como (numerador)/(denominador). "
+        "No escribas comandos LaTeX ni símbolos decorativos. "
+        "Si la imagen contiene una integral, devuelve solamente la función que se integra "
+        "(por ejemplo, para integral de x dx devuelve x); no incluyas el símbolo integral "
+        "ni dx, porque la aplicación permite elegir los límites aparte. "
+        "Si contiene una ecuación, conserva el signo =. Si son datos estadísticos, "
+        "sepáralos con comas. Si hay varios ejercicios, transcribe solo el primero. "
+        "Si no puedes leerlo, responde exactamente NO_RECONOCIDO."
     )
     payload = {
         "contents": [{
@@ -269,7 +276,17 @@ def pedir_a_la_ia(bytes_imagen):
     except (ValueError, KeyError, IndexError, TypeError) as error:
         raise RuntimeError("Gemini respondió, pero no pude leer la transcripción. Intenta con otra foto.") from error
 
-    texto = re.sub(r"^\s*```(?:text|python)?\s*|\s*```$", "", texto).strip()
+    texto = re.sub(r"^\s*```(?:text|python)?\s*|\s*```$", "", texto, flags=re.IGNORECASE).strip()
+    # Algunas respuestas del modelo agregan encabezados como "Write:" o "The answer is".
+    texto = re.sub(
+        r"(?is)^\s*(?:(?:write|answer|exercise|transcription)\s*[:：-]?|"
+        r"(?:the\s+)?(?:answer|expression|exercise)\s+is\s*[:：-]?)\s*",
+        "", texto,
+    ).strip()
+    # Conserva la primera línea: el modelo debe entregar una sola expresión.
+    texto = texto.splitlines()[0].strip() if texto else ""
+    if texto.upper() == "NO_RECONOCIDO":
+        raise RuntimeError("No pude leer bien el ejercicio. Toma otra foto más clara y procura que se vea completo.")
     if not texto:
         raise RuntimeError("No pude reconocer el ejercicio. Intenta con una foto más clara y recortada.")
     return texto
