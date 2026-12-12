@@ -35,7 +35,7 @@ st.set_page_config(page_title="MateFácil", page_icon="🧮")
 #  1. CONFIGURACIÓN
 # ============================================================
 # IA de visión en la nube. La clave se configura en st.secrets o GEMINI_API_KEY.
-MODELO_IA = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+MODELO_IA = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 URL_GEMINI = f"https://generativelanguage.googleapis.com/v1beta/models/{MODELO_IA}:generateContent"
 
 TEMAS = [
@@ -59,15 +59,35 @@ EJEMPLOS = {
 }
 
 # Instrucción que se le manda a la IA junto con la foto
-INSTRUCCION_FOTO = (
-    "Transcribe el ejercicio de matemáticas que aparece en la imagen en UNA "
-    "sola línea de texto plano. Reglas: usa ^ para potencias, * para "
-    "multiplicar, / para dividir, sqrt() para raíces, sin(), cos(), tan() "
-    "para trigonometría y pi para π. Para ecuaciones usa el signo =. Si son "
-    "datos de estadística, sepáralos con comas. Si hay varios ejercicios, "
-    "transcribe solo el primero. No lo resuelvas ni agregues explicaciones: "
-    "responde únicamente con el ejercicio."
-)
+INSTRUCCION_FOTO = """Eres un lector experto de matemáticas. Examina la imagen con cuidado.
+Devuelve EXCLUSIVAMENTE un objeto JSON válido, sin Markdown ni explicaciones,
+con estas claves exactas:
+{
+  "tema": "Aritmética|Álgebra|Ecuación lineal|Ecuación cuadrática|Funciones|Derivadas|Integrales|Cálculo (límites)|Trigonometría|Geometría|Estadística",
+  "expresion": "expresión matemática en texto plano",
+  "integral_definida": false,
+  "limite_inferior": "",
+  "limite_superior": "",
+  "variable": "x",
+  "confianza": 0.0,
+  "duda": ""
+}
+REGLAS IMPORTANTES:
+- Copia exactamente el ejercicio visible; no lo resuelvas.
+- Para fracciones usa (numerador)/(denominador); para potencias x^2; para raíces sqrt(...).
+- Usa * para multiplicación, / para división, pi para π y sin/cos/tan para trigonometría.
+- En una integral, escribe SOLO el integrando en "expresion". Si tiene límites, marca
+  integral_definida=true, identifica el límite inferior y el superior por su posición
+  matemática, y ponlos en sus campos. Ejemplo visual ∫_2^1 x dx: expresion="x",
+  limite_inferior="2", limite_superior="1".
+- Si es integral indefinida, integral_definida=false y ambos límites vacíos.
+- No confundas ∫ con paréntesis, ni el exponente con un límite de integral.
+- Conserva signos negativos, paréntesis, subíndices relevantes y todos los términos.
+- Si hay varios ejercicios, elige el primero completo y más visible.
+- Si no puedes leer un símbolo, no inventes: deja una marca [ILEGIBLE] en duda y
+  baja confianza. No escribas palabras como "write", "answer" o instrucciones.
+- Si no es posible identificar el ejercicio, deja expresion vacía.
+"""
 
 
 # ============================================================
@@ -104,45 +124,80 @@ class ErrorDeEjercicio(Exception):
     """Error con un mensaje pensado para que lo lea la persona."""
 
 
+def _quitar_llaves_latex(texto):
+    """Convierte grupos LaTeX {a+b} a (a+b), sin evaluar nada."""
+    return texto.replace("{", "(").replace("}", ")")
+
+
 def limpiar(texto):
-    """Pone el texto en minúsculas y cambia símbolos y nombres en español."""
-    t = texto.strip().lower()
-    # "√9" o "√x" -> "sqrt(9)" / "sqrt(x)"
-    t = re.sub(r"√\s*(\d+(\.\d+)?|[a-z])", r"sqrt(\1)", t)
-    for viejo, nuevo in SIMBOLOS.items():
-        t = t.replace(viejo, nuevo)
+    """Normaliza notación común, Unicode y fragmentos LaTeX a texto SymPy."""
+    t = str(texto or "").strip().lower()
+    t = re.sub(r"```(?:text|latex|python)?|```", "", t)
+    t = re.sub(r"^\s*(?:write|answer|respuesta|resultado)\s*:?\s*", "", t, flags=re.I)
+    t = t.replace("\\left", "").replace("\\right", "")
+    t = t.replace("\\cdot", "*").replace("\\times", "*").replace("\\div", "/")
+    t = t.replace("\\pi", "pi").replace("\\,", " ").replace("\\!", "")
+    t = t.replace("\\displaystyle", "").replace("\\mathrm", "")
+    t = t.replace("\\text", "")
+    # Fracciones y raíces LaTeX sencillas (el modelo visual debe entregar texto plano).
+    t = re.sub(r"\\(?:dfrac|tfrac|frac)\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"((\1)/(\2))", t)
+    t = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"sqrt(\1)", t)
+    t = re.sub(r"\\(?:dfrac|tfrac|frac)\s*\(([^()]*)\)\s*\(([^()]*)\)", r"((\1)/(\2))", t)
+    t = t.replace("\\sqrt", "sqrt")
+    t = t.replace("\\sin", "sin").replace("\\cos", "cos").replace("\\tan", "tan")
+    t = t.replace("\\ln", "log").replace("\\log", "log")
+    t = t.replace("\\infty", "oo")
+    t = t.replace("\\{", "(").replace("\\}", ")")
+    t = t.replace("\\[", "(").replace("\\]", ")")
+    t = t.replace("\\(", "(").replace("\\)", ")")
+    t = t.replace("\\", "")
+    t = t.replace("−", "-").replace("–", "-").replace("—", "-")
+    t = t.replace("×", "*").replace("·", "*").replace("÷", "/")
+    t = t.replace("π", "pi").replace("∞", "oo")
+    t = t.replace("²", "^2").replace("³", "^3").replace("⁴", "^4")
+    t = t.replace("⁵", "^5").replace("⁻", "-").replace("⁺", "+")
+    t = t.replace("√", "sqrt")
+    # Notación española y nombres frecuentes.
     for viejo, nuevo in NOMBRES_ES.items():
-        t = re.sub(rf"(?<![a-z]){viejo}(?![a-z])", nuevo, t)
+        t = re.sub(rf"(?<![a-z]){re.escape(viejo)}(?![a-z])", nuevo, t)
+    t = re.sub(r"\s+", " ", t).strip()
     return t
 
 
 def leer(texto, evaluar=True):
-    """Convierte un texto como '3x^2 + 1' en una expresión de SymPy."""
+    """Convierte una expresión matemática en SymPy con validación estricta."""
     t = limpiar(texto)
-    # Gemini a veces antepone una palabra o frase al texto reconocido.
-    t = re.sub(r"^\s*(?:write|answer|exercise|transcription|respuesta|ejercicio)\s*[:：-]?\s*", "", t)
-    t = re.sub(r"^\s*(?:the\s+)?(?:integral|exercise)\s+(?:is|of)\s+", "", t)
-    if len(t) > 200:
-        raise ErrorDeEjercicio("El ejercicio es demasiado largo.")
-    if "=" in t:
-        raise ErrorDeEjercicio("Aquí no debe haber un signo =. "
-                               "Para ecuaciones usa Ecuación lineal o cuadrática.")
-    # Seguridad: solo números, letras y operadores matemáticos
-    if not re.fullmatch(r"[0-9a-z\s+\-*/^().,!]*", t):
-        raise ErrorDeEjercicio("Hay símbolos que no entiendo. "
-                               "Usa números, letras y + - * / ^ ( )")
-    for palabra in re.findall(r"[a-z]+", t):
-        if len(palabra) > 3 and palabra not in PALABRAS_PERMITIDAS:
-            raise ErrorDeEjercicio(f"No reconozco la palabra «{palabra}».")
-    if not t.strip():
+    if len(t) > 500:
+        raise ErrorDeEjercicio("El ejercicio es demasiado largo (máximo 500 caracteres).")
+    if not t:
         raise ErrorDeEjercicio("Escribe el ejercicio en la caja de texto.")
+    if "=" in t:
+        raise ErrorDeEjercicio("Aquí no debe haber un signo =. Para ecuaciones usa el tema de ecuaciones.")
+    # Evita texto de la IA, comandos y caracteres no matemáticos.
+    if not re.fullmatch(r"[0-9a-z_\s+\-*/^().,!]*", t):
+        raise ErrorDeEjercicio("Hay símbolos que no reconozco. Revisa la foto o escribe la expresión con + - * / ^ ( ).")
+    nombres = set(re.findall(r"[a-z_]+", t))
+    permitidos = PALABRAS_PERMITIDAS | {"x", "y", "z", "t", "n", "a", "b", "c", "k", "m", "e", "i", "oo"}
+    desconocidos = sorted(n for n in nombres if n not in permitidos)
+    if desconocidos:
+        raise ErrorDeEjercicio("No reconozco «" + ", ".join(desconocidos) + "». Quita el texto adicional o revisa el reconocimiento de la foto.")
+    funciones = {nombre: valor for nombre, valor in {
+        "sin": __import__("sympy").sin, "cos": __import__("sympy").cos,
+        "tan": __import__("sympy").tan, "cot": __import__("sympy").cot,
+        "sec": __import__("sympy").sec, "csc": __import__("sympy").csc,
+        "asin": __import__("sympy").asin, "acos": __import__("sympy").acos,
+        "atan": __import__("sympy").atan, "sinh": __import__("sympy").sinh,
+        "cosh": __import__("sympy").cosh, "tanh": __import__("sympy").tanh,
+        "sqrt": sqrt, "cbrt": __import__("sympy").cbrt,
+        "log": __import__("sympy").log, "exp": __import__("sympy").exp,
+        "abs": __import__("sympy").Abs, "pi": pi, "e": E, "i": __import__("sympy").I, "oo": oo,
+        "factorial": __import__("sympy").factorial,
+    }.items()}
     try:
-        return parse_expr(t, local_dict={"e": E}, transformations=REGLAS,
+        return parse_expr(t, local_dict=funciones, transformations=REGLAS,
                           evaluate=evaluar)
     except Exception as error:
-        raise ErrorDeEjercicio(
-            f"No entendí «{texto}». Revisa los paréntesis y los signos."
-        ) from error
+        raise ErrorDeEjercicio(f"No pude interpretar «{texto}». Comprueba fracciones, paréntesis y signos.") from error
 
 
 def partir_ecuacion(texto):
@@ -207,116 +262,116 @@ def obtener_clave_gemini():
 
 
 def pedir_a_la_ia(bytes_imagen):
-    """Envía una imagen a Gemini y devuelve la transcripción del ejercicio."""
+    """Usa Gemini Vision y devuelve una lectura estructurada del ejercicio."""
     clave = obtener_clave_gemini()
     if not clave:
-        raise RuntimeError(
-            "Falta configurar GEMINI_API_KEY. En Streamlit Cloud agrégala en "
-            "App settings > Secrets; para probar localmente usa .streamlit/secrets.toml."
-        )
-
+        raise RuntimeError("Falta GEMINI_API_KEY en Streamlit Cloud > Settings > Secrets.")
     try:
         imagen = Image.open(io.BytesIO(bytes_imagen)).convert("RGB")
     except Exception as error:
         raise RuntimeError("No se pudo abrir la imagen. Usa JPG o PNG.") from error
 
-    # Comprimir antes de enviarla: reduce transferencia y uso de memoria.
-    imagen.thumbnail((1280, 1280))
+    # Mantener detalle suficiente para exponentes, fracciones y límites pequeños.
+    imagen.thumbnail((1800, 1800))
     buffer = io.BytesIO()
-    imagen.save(buffer, format="JPEG", quality=82, optimize=True)
+    imagen.save(buffer, format="JPEG", quality=92, optimize=True)
     imagen_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
-
-    instruccion = (
-        "Actúa únicamente como lector de ejercicios matemáticos escritos a mano o impresos. "
-        "Transcribe el ejercicio más destacado y devuelve SOLO su contenido matemático; "
-        "no agregues frases, instrucciones, explicaciones, traducciones ni la palabra write. "
-        "No resuelvas el ejercicio. Usa texto plano: potencias con ^, multiplicación con *, "
-        "división con /, raíces como sqrt(...), y fracciones como (numerador)/(denominador). "
-        "No uses LaTeX, Markdown, corchetes ni signos [?]. "
-        "IMPORTANTE PARA INTEGRALES: conserva los límites si aparecen. Escribe una integral "
-        "definida exactamente así: INTEGRAL[inferior=2;superior=1;funcion=x]. "
-        "Si no tiene límites, escribe solo la función integranda, por ejemplo x^2+3x. "
-        "Para derivadas, ecuaciones y demás ejercicios, conserva todos los números y signos. "
-        "Si no puedes distinguir un dato, responde exactamente NO_RECONOCIDO."
-    )
     payload = {
-        "contents": [{
-            "parts": [
-                {"text": instruccion},
-                {"inline_data": {"mime_type": "image/jpeg", "data": imagen_b64}},
-            ]
-        }],
-        "generationConfig": {"temperature": 0, "maxOutputTokens": 180},
+        "contents": [{"parts": [
+            {"text": INSTRUCCION_FOTO},
+            {"inline_data": {"mime_type": "image/jpeg", "data": imagen_b64}},
+        ]}],
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": 700,
+            "responseMimeType": "application/json",
+        },
     }
-
     try:
-        respuesta = requests.post(
-            URL_GEMINI,
-            headers={"x-goog-api-key": clave},
-            json=payload,
-            timeout=(10, 90),
-        )
+        respuesta = requests.post(URL_GEMINI, headers={"x-goog-api-key": clave},
+                                  json=payload, timeout=(15, 120))
     except requests.exceptions.Timeout as error:
-        raise RuntimeError("La IA en la nube tardó demasiado. Intenta de nuevo con una foto más recortada.") from error
+        raise RuntimeError("El reconocimiento tardó demasiado. Recorta la foto y vuelve a intentarlo.") from error
     except requests.exceptions.RequestException as error:
-        raise RuntimeError(f"No se pudo conectar con la IA en la nube: {error}") from error
+        raise RuntimeError(f"No se pudo conectar con Gemini: {error}") from error
 
     if respuesta.status_code == 400:
-        raise RuntimeError("Gemini rechazó la solicitud. Revisa que la imagen sea JPG/PNG y que el modelo esté disponible.")
+        detalle = respuesta.text[:500]
+        raise RuntimeError("Gemini rechazó la solicitud. Revisa el modelo GEMINI_MODEL y el formato de la imagen. " + detalle)
     if respuesta.status_code in (401, 403):
         raise RuntimeError("La clave de Gemini no es válida o no tiene permiso. Revisa GEMINI_API_KEY en Secrets.")
+    if respuesta.status_code == 404:
+        raise RuntimeError(f"No se encontró el modelo {MODELO_IA}. En Secrets/Variables revisa GEMINI_MODEL o usa gemini-3.8-flash.")
     if respuesta.status_code == 429:
-        raise RuntimeError("Se alcanzó el límite temporal de solicitudes de Gemini. Espera un momento y vuelve a intentar.")
+        raise RuntimeError("Se alcanzó el límite temporal de Gemini. Espera un momento y vuelve a intentar.")
     if respuesta.status_code != 200:
-        raise RuntimeError(f"Error de Gemini (HTTP {respuesta.status_code}): {respuesta.text[:300]}")
-
+        raise RuntimeError(f"Error de Gemini (HTTP {respuesta.status_code}): {respuesta.text[:350]}")
     try:
         datos = respuesta.json()
         partes = datos["candidates"][0]["content"]["parts"]
-        texto = " ".join(parte.get("text", "") for parte in partes).strip()
+        bruto = "\n".join(parte.get("text", "") for parte in partes).strip()
     except (ValueError, KeyError, IndexError, TypeError) as error:
-        raise RuntimeError("Gemini respondió, pero no pude leer la transcripción. Intenta con otra foto.") from error
+        raise RuntimeError("Gemini respondió sin una transcripción legible. Prueba con otra foto.") from error
 
-    texto = re.sub(r"^\s*```(?:text|python)?\s*|\s*```$", "", texto).strip()
-    if not texto:
-        raise RuntimeError("No pude reconocer el ejercicio. Intenta con una foto más clara y recortada.")
-    return texto
+    bruto = re.sub(r"^\s*```(?:json)?\s*|\s*```$", "", bruto).strip()
+    try:
+        lectura = __import__("json").loads(bruto)
+    except Exception:
+        # Recuperación para modelos que añaden texto antes/después del JSON.
+        match = re.search(r"\{.*\}", bruto, flags=re.S)
+        if not match:
+            raise RuntimeError("La IA no entregó una lectura estructurada. Intenta recortar y enfocar el ejercicio.")
+        try:
+            lectura = __import__("json").loads(match.group(0))
+        except Exception as error:
+            raise RuntimeError("No pude interpretar la respuesta de la IA. Vuelve a tomar la foto.") from error
 
-
-def interpretar_integral_foto(texto):
-    """Extrae los límites y la función si Gemini reconoce una integral definida."""
-    patron = r"INTEGRAL\s*\[\s*inferior\s*=\s*([^;]+)\s*;\s*superior\s*=\s*([^;]+)\s*;\s*funcion\s*=\s*(.+?)\s*\]"
-    coincidencia = re.fullmatch(patron, texto.strip(), flags=re.IGNORECASE)
-    if not coincidencia:
-        return texto.strip()
-    inferior, superior, funcion = [parte.strip() for parte in coincidencia.groups()]
-    st.session_state["foto_integral_definida"] = True
-    st.session_state["foto_integral_inferior"] = inferior
-    st.session_state["foto_integral_superior"] = superior
-    return funcion
+    lectura = {
+        "tema": str(lectura.get("tema", "Álgebra")),
+        "expresion": str(lectura.get("expresion", "")).strip(),
+        "integral_definida": bool(lectura.get("integral_definida", False)),
+        "limite_inferior": str(lectura.get("limite_inferior", "")).strip(),
+        "limite_superior": str(lectura.get("limite_superior", "")).strip(),
+        "variable": str(lectura.get("variable", "x")).strip() or "x",
+        "confianza": lectura.get("confianza", 0.5),
+        "duda": str(lectura.get("duda", "")).strip(),
+    }
+    if not lectura["expresion"]:
+        raise RuntimeError("No pude distinguir la expresión matemática. Toma la foto más cerca, enfocada y con buena luz.")
+    if lectura["tema"] not in TEMAS:
+        lectura["tema"] = "Integrales" if "integral" in bruto.lower() else "Álgebra"
+    return lectura
 
 
 def leer_foto():
-    """Lee la imagen elegida y rellena la caja de ejercicio."""
+    """Lee la imagen y configura automáticamente el tema y sus campos."""
     imagen = st.session_state.get("camara")
     if imagen is None:
         imagen = st.session_state.get("galeria")
-
     if imagen is None:
         st.session_state["aviso_foto"] = ("warning", "Primero toma o selecciona una fotografía.")
         return
-
     try:
-        with st.spinner("MateFácil está leyendo la imagen con IA en la nube..."):
-            transcripcion = pedir_a_la_ia(imagen.getvalue())
-        if transcripcion.strip().upper() == "NO_RECONOCIDO":
-            raise RuntimeError("No pude distinguir el ejercicio. Intenta con una foto más cercana, derecha y bien iluminada.")
-        transcripcion = interpretar_integral_foto(transcripcion)
-        st.session_state["ejercicio"] = transcripcion
-        st.session_state["aviso_foto"] = (
-            "success",
-            "Ejercicio reconocido. Revisa el texto y pulsa «Resolver» para obtener el procedimiento."
-        )
+        with st.spinner("MateFácil está analizando la foto y separando sus símbolos..."):
+            lectura = pedir_a_la_ia(imagen.getvalue())
+        st.session_state["ejercicio"] = lectura["expresion"]
+        st.session_state["tema"] = lectura["tema"]
+        if lectura["tema"] == "Integrales":
+            st.session_state["integral_definida"] = lectura["integral_definida"]
+            if lectura["limite_inferior"]:
+                st.session_state["limite_a"] = lectura["limite_inferior"]
+            if lectura["limite_superior"]:
+                st.session_state["limite_b"] = lectura["limite_superior"]
+        try:
+            confianza = float(lectura["confianza"])
+        except (TypeError, ValueError):
+            confianza = 0.5
+        confianza = max(0.0, min(1.0, confianza))
+        mensaje = "Ejercicio reconocido. Revisa la expresión y pulsa Resolver."
+        if confianza < 0.75 or lectura["duda"]:
+            mensaje += " Atención: hay símbolos que podrían estar mal leídos; verifica la transcripción antes de resolver."
+        st.session_state["aviso_foto"] = ("success", mensaje)
+        st.session_state["lectura_duda"] = lectura["duda"]
     except Exception as error:
         st.session_state["aviso_foto"] = ("error", str(error))
 
@@ -326,8 +381,35 @@ def leer_foto():
 # ============================================================
 # ---------- Aritmética ----------
 def tema_aritmetica(texto):
-    paso("Operación:", leer(texto, evaluar=False))
-    resultado = leer(texto)
+    # En aritmética también son válidas las operaciones escritas con resultado:
+    # por ejemplo, 25 + 18 = 43. Se calcula el lado izquierdo y se comprueba
+    # si coincide con el derecho, sin tratarlo como una ecuación algebraica.
+    texto_limpio = limpiar(texto)
+    if "=" in texto_limpio:
+        partes = texto_limpio.split("=")
+        if len(partes) != 2 or not partes[0].strip() or not partes[1].strip():
+            raise ErrorDeEjercicio("La suma debe tener una operación y un resultado. Ejemplo: 25 + 18 = 43.")
+        operacion = leer(partes[0], evaluar=False)
+        resultado = leer(partes[0])
+        esperado = leer(partes[1])
+        if resultado.free_symbols or esperado.free_symbols:
+            raise ErrorDeEjercicio("En Aritmética usa números y operaciones. Para expresiones con letras usa Álgebra.")
+        if resultado.has(zoo) or resultado.has(nan) or esperado.has(zoo) or esperado.has(nan):
+            raise ErrorDeEjercicio("La operación no está definida; revisa si hay una división entre cero.")
+        paso("Operación:", operacion)
+        paso("Resultado calculado:", resultado)
+        paso("Resultado escrito en la foto:", esperado)
+        if simplify(resultado - esperado) == 0:
+            st.success("¡Correcto! La operación y el resultado coinciden.")
+        else:
+            st.warning("El resultado escrito no coincide. El resultado correcto es:")
+            paso("Resultado correcto:", resultado)
+        if not resultado.is_Integer:
+            paso("En decimales:", N(resultado, 10))
+        return
+
+    paso("Operación:", leer(texto_limpio, evaluar=False))
+    resultado = leer(texto_limpio)
     if resultado.free_symbols:
         raise ErrorDeEjercicio("Hay letras en la operación. Para eso usa el tema Álgebra.")
     if resultado.has(zoo) or resultado.has(nan):
@@ -567,35 +649,38 @@ def regla_integral(t, v):
 def tema_integrales(texto, definida, limite_a, limite_b):
     f = leer(lado_derecho(texto))
     v = variable_de(f)
-    paso("Función a integrar:", rf"\int \left({latex(f)}\right) d{latex(v)}")
-
+    if len(f.free_symbols) > 1:
+        raise ErrorDeEjercicio("La integral debe tener una sola variable de integración. Especifica la función de una variable.")
+    paso("Integral original:", rf"\int \left({latex(f)}\right) \, d{latex(v)}")
     F = integrate(f, v)
     if F.has(Integral):
-        raise ErrorDeEjercicio("No encontré una forma sencilla de integrar esto.")
-
+        paso("Integral que SymPy no pudo cerrar:", latex(F))
+        st.warning("No se encontró una antiderivada elemental. Puede requerir funciones especiales o métodos numéricos.")
+        return
     if f.is_Add:
         st.markdown("**Integramos término por término:**")
-        for termino in f.args:
-            st.latex(rf"\int {latex(termino)} \, d{latex(v)} = {latex(integrate(termino, v))}")
+        for termino in f.as_ordered_terms():
+            ant = integrate(termino, v)
+            st.latex(rf"\int {latex(termino)}\,d{latex(v)} = {latex(ant)}")
             st.caption(regla_integral(termino, v))
     else:
         st.caption(regla_integral(f, v))
-
     if not definida:
-        paso("Resultado (la C es la constante de integración):", rf"{latex(F)} + C")
+        paso("Resultado (integral indefinida):", rf"{latex(F)} + C")
         return
-
     a, b = leer(limite_a), leer(limite_b)
-    paso("Antiderivada F:", rf"F({latex(v)}) = {latex(F)}")
-    resultado = integrate(f, (v, a, b))
-    if a.has(oo) or b.has(oo) or a.has(-oo):
-        paso("Resultado:", rf"\int_{{{latex(a)}}}^{{{latex(b)}}} {latex(f)} \, d{latex(v)} = {latex(resultado)}")
-    else:
-        paso("Evaluamos F(b) − F(a):",
-             rf"\left[{latex(F)}\right]_{{{latex(a)}}}^{{{latex(b)}}} = "
-             rf"{latex(F.subs(v, b))} - \left({latex(F.subs(v, a))}\right) = {latex(resultado)}")
-    if resultado.is_number and resultado.is_real and not resultado.is_Integer:
-        paso("En decimales:", N(resultado, 8))
+    if a.free_symbols or b.free_symbols:
+        raise ErrorDeEjercicio("Para una integral definida, los límites deben ser valores numéricos o infinito.")
+    paso("Sustituimos los límites (superior menos inferior):",
+         rf"\left[{latex(F)}\right]_{{{latex(a)}}}^{{{latex(b)}}}")
+    valor_superior = simplify(F.subs(v, b))
+    valor_inferior = simplify(F.subs(v, a))
+    resultado = simplify(integrate(f, (v, a, b)))
+    paso("Evaluamos F(límite superior) − F(límite inferior):",
+         rf"{latex(valor_superior)} - ({latex(valor_inferior)}) = {latex(resultado)}")
+    paso("Resultado final:", resultado)
+    if resultado.is_number:
+        paso("Aproximación decimal:", N(resultado, 10))
 
 
 # ---------- Cálculo: límites ----------
@@ -821,9 +906,9 @@ def tema_geometria():
 #  6. LA PANTALLA (lo que se ve y se toca)
 # ============================================================
 st.title("🧮 MateFácil")
-st.caption("Resuelve ejercicios de matemáticas paso a paso. Escríbelos o léelos desde una foto.")
+st.caption("Resuelve ejercicios de matemáticas paso a paso. Escribe el ejercicio o súbelo en una fotografía.")
 
-tema = st.selectbox("Tema", TEMAS)
+tema = st.selectbox("Tema", TEMAS, key="tema")
 
 # Geometría usa casillas numéricas, así que tiene su propia pantalla
 if tema == "Geometría":
@@ -844,15 +929,11 @@ elif tema == "Derivadas":
                            format_func=lambda n: {1: "Primera", 2: "Segunda", 3: "Tercera"}[n])
     op["punto"] = st.text_input("Evaluar la derivada en x = (opcional)")
 elif tema == "Integrales":
-    st.caption("Para una integral definida, activa la casilla y revisa los límites. El inferior es el de abajo y el superior es el de arriba.")
-    definida_foto = bool(st.session_state.get("foto_integral_definida", False))
-    op["definida"] = st.checkbox("Integral definida (con límites)", value=definida_foto)
+    op["definida"] = st.checkbox("Integral definida (con límites)", key="integral_definida")
     if op["definida"]:
         col1, col2 = st.columns(2)
-        inferior_foto = st.session_state.get("foto_integral_inferior", "0")
-        superior_foto = st.session_state.get("foto_integral_superior", "1")
-        op["a"] = col1.text_input("Límite inferior", inferior_foto, key="limite_inferior_integral")
-        op["b"] = col2.text_input("Límite superior", superior_foto, key="limite_superior_integral")
+        op["a"] = col1.text_input("Límite inferior", "0", key="limite_a")
+        op["b"] = col2.text_input("Límite superior", "1", key="limite_b")
 elif tema == "Cálculo (límites)":
     op["punto"] = st.text_input("x tiende a (usa oo para infinito)", "0")
     op["lado"] = st.radio("Acercándose desde", ["Ambos lados", "Izquierda", "Derecha"], horizontal=True)
@@ -902,6 +983,9 @@ with st.expander("📷 Leer ejercicio desde una foto"):
     if aviso:
         nivel, mensaje = aviso
         getattr(st, nivel)(mensaje)
+    duda_lectura = st.session_state.get("lectura_duda")
+    if duda_lectura:
+        st.caption(f"Símbolos que conviene revisar: {duda_lectura}")
 
 # ---- Botón Resolver ----
 if st.button("Resolver", type="primary"):
@@ -935,3 +1019,6 @@ if st.button("Resolver", type="primary"):
             st.error(f"No pude resolver este ejercicio. Revisa cómo está escrito (ejemplo: {ejemplo}).")
             with st.expander("Detalle técnico del error"):
                 st.code(f"{type(error).__name__}: {error}")
+
+st.divider()
+st.caption("MateFácil usa SymPy para los cálculos y Gemini para leer fotografías. Verifica siempre que la transcripción coincida con tu ejercicio.")
