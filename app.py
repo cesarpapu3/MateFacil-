@@ -444,15 +444,23 @@ def _combinar_limites_integral(resultado, verificacion):
     verif_b = verificacion["limite_superior"]
     confianza = verificacion["confianza_limites"]
 
-    # Una segunda lectura con buena confianza es la fuente principal para los límites.
-    if verif_definida and verif_a and verif_b and confianza >= 0.70:
-        if (primero_a and primero_b) and (primero_a != verif_a or primero_b != verif_b):
-            _anexar_duda(resultado, f"La primera lectura y la verificación discreparon. Se usaron los límites de la segunda lectura: abajo {verif_a}, arriba {verif_b}.")
+    # Solo se aceptan automáticamente si ambas lecturas independientes coinciden.
+    # Una confianza alta de Gemini no garantiza que la posición visual se haya leído bien.
+    if (primero_definida and primero_a and primero_b and verif_definida
+            and verif_a and verif_b and confianza >= 0.70
+            and primero_a == verif_a and primero_b == verif_b):
         resultado["es_definida"] = True
-        resultado["limite_inferior"] = verif_a
-        resultado["limite_superior"] = verif_b
+        resultado["limite_inferior"] = primero_a
+        resultado["limite_superior"] = primero_b
         resultado["confianza_limites"] = confianza
         resultado["lectura_integral"] = verificacion.get("lectura_integral", "")
+        return
+
+    if verif_definida and primero_definida and primero_a and primero_b and verif_a and verif_b:
+        resultado["es_definida"] = True
+        resultado["limite_inferior"] = ""
+        resultado["limite_superior"] = ""
+        _anexar_duda(resultado, f"Las dos lecturas no coincidieron (primera: abajo {primero_a}, arriba {primero_b}; segunda: abajo {verif_a}, arriba {verif_b}). Escribe los límites manualmente.")
         return
 
     if verif_definida:
@@ -736,6 +744,7 @@ def leer_foto():
                 # No rellenar nunca con 0 y 1: solo se muestran límites leídos de la foto.
                 st.session_state["limite_inferior_integral"] = resultado.get("limite_inferior", "") if definida else ""
                 st.session_state["limite_superior_integral"] = resultado.get("limite_superior", "") if definida else ""
+                st.session_state["confirmar_limites_integral"] = False
         confianza = resultado.get("confianza", 0.0)
         duda = str(resultado.get("duda") or "").strip()
         if confianza < 0.65 or duda:
@@ -1020,7 +1029,7 @@ def regla_integral(t, v):
     return "Se usa una integral conocida o un método (sustitución, por partes)."
 
 
-def tema_integrales(texto, definida, limite_a, limite_b, respuesta_indicada=""):
+def tema_integrales(texto, definida, limite_a, limite_b, respuesta_indicada="", limites_confirmados=False):
     f = leer(lado_derecho(texto))
     v = variable_de(f)
     paso("Función a integrar:", rf"\int \left({latex(f)}\right) d{latex(v)}")
@@ -1051,7 +1060,9 @@ def tema_integrales(texto, definida, limite_a, limite_b, respuesta_indicada=""):
         return
 
     if not str(limite_a).strip() or not str(limite_b).strip():
-        raise ErrorDeEjercicio("No resolveré esta integral todavía: falta confirmar el límite de abajo o el de arriba. Revisa los dos campos. MateFácil no debe sustituirlos automáticamente por 0 y 1.")
+        raise ErrorDeEjercicio("No resolveré esta integral todavía: falta escribir el límite de abajo o el de arriba. Revisa los dos campos; MateFácil no inventará valores.")
+    if not limites_confirmados:
+        raise ErrorDeEjercicio("Primero marca la casilla de confirmación: revisa que el límite inferior (abajo) y el superior (arriba) sean exactamente los de tu ejercicio.")
     a, b = leer(limite_a), leer(limite_b)
     if a.free_symbols or b.free_symbols or a.has(zoo) or a.has(nan) or b.has(zoo) or b.has(nan) or a in (oo, -oo) or b in (oo, -oo):
         raise ErrorDeEjercicio("Los límites deben ser números finitos válidos. Revisa el límite inferior y el superior.")
@@ -1312,6 +1323,11 @@ def limpiar_contexto_foto():
     st.session_state.pop("resultado_indicado_foto", None)
 
 
+def reiniciar_confirmacion_limites():
+    """Obliga a revisar de nuevo los límites cuando el usuario modifica un campo."""
+    st.session_state["confirmar_limites_integral"] = False
+
+
 # ============================================================
 #  6. LA PANTALLA (lo que se ve y se toca)
 # ============================================================
@@ -1370,8 +1386,12 @@ elif tema == "Integrales":
         if "limite_superior_integral" not in st.session_state:
             st.session_state["limite_superior_integral"] = ""
         col1, col2 = st.columns(2)
-        op["a"] = col1.text_input("Límite inferior (abajo)", key="limite_inferior_integral")
-        op["b"] = col2.text_input("Límite superior (arriba)", key="limite_superior_integral")
+        op["a"] = col1.text_input("Límite inferior (abajo)", key="limite_inferior_integral", on_change=reiniciar_confirmacion_limites)
+        op["b"] = col2.text_input("Límite superior (arriba)", key="limite_superior_integral", on_change=reiniciar_confirmacion_limites)
+        if "confirmar_limites_integral" not in st.session_state:
+            st.session_state["confirmar_limites_integral"] = False
+        st.warning("Antes de resolver, comprueba que el número de abajo y el de arriba coincidan exactamente con tu ejercicio. La IA puede confundirlos al leer la foto.")
+        op["confirmados"] = st.checkbox("Confirmo que los límites de la integral son correctos", key="confirmar_limites_integral")
 elif tema == "Cálculo (límites)":
     if "punto_limite" not in st.session_state:
         st.session_state["punto_limite"] = "0"
@@ -1415,7 +1435,7 @@ if st.button("Resolver", type="primary"):
             elif tema == "Derivadas":
                 tema_derivadas(ejercicio, op["orden"], op["punto"])
             elif tema == "Integrales":
-                tema_integrales(ejercicio, op["definida"], op.get("a", ""), op.get("b", ""), respuesta_foto)
+                tema_integrales(ejercicio, op["definida"], op.get("a", ""), op.get("b", ""), respuesta_foto, op.get("confirmados", False))
             elif tema == "Cálculo (límites)":
                 tema_limites(ejercicio, op["punto"], op["lado"])
             elif tema == "Trigonometría":
@@ -1428,3 +1448,5 @@ if st.button("Resolver", type="primary"):
             st.error("No pude resolver este ejercicio. Comprueba que la foto o la expresión estén completas.")
             with st.expander("Detalle técnico del error"):
                 st.code(f"{type(error).__name__}: {error}")
+
+
