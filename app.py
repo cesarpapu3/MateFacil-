@@ -83,6 +83,8 @@ Usa exactamente estas claves:
   "es_definida": false,
   "limite_inferior": "",
   "limite_superior": "",
+  "confianza_limites": 0.0,
+  "lectura_integral": "",
   "resultado_indicado": "",
   "figura": "",
   "datos_geometria": {},
@@ -95,8 +97,11 @@ REGLAS CRÍTICAS:
    límite superior (el número DE ARRIBA) y cualquier resultado impreso después de dx.
    Ejemplo visual: integral con 2 abajo, 1 arriba, integrando x y luego '= 1/2':
    tema='Integrales', expresion='x', es_definida=true, limite_inferior='2',
-   limite_superior='1', resultado_indicado='1/2'. NO intercambies los límites.
-   Si no hay límites, es_definida=false. No agregues '+ C' a expresion.
+   limite_superior='1', confianza_limites=1.0, resultado_indicado='1/2'.
+   NO intercambies los límites: el inferior va DEBAJO y el superior va ENCIMA.
+   La respuesta que aparece DESPUÉS de dx nunca es un límite. Si un límite no
+   es claramente visible, deja ese campo vacío; NUNCA inventes 0 ni 1 como valores
+   predeterminados. Si no hay límites, es_definida=false. No agregues '+ C' a expresion.
 2. ARITMÉTICA: si aparece '25 + 18 = 43', expresa '25 + 18' en expresion y '43'
    en resultado_indicado. No confundas una igualdad de comprobación con ecuación.
 3. ECUACIONES: conserva los dos lados y el signo '=' dentro de expresion.
@@ -352,6 +357,125 @@ def _texto_json_gemini(datos):
         raise RuntimeError("Gemini respondió sin una transcripción legible. Prueba con una foto más clara.")
 
 
+def verificar_limites_integral(bytes_imagen):
+    """Segunda lectura enfocada SOLO en los límites; devuelve None si falla."""
+    clave = obtener_clave_gemini()
+    if not clave:
+        return None
+    instruccion = r"""Lee únicamente los límites de la integral definida que aparece en la imagen.
+NO resuelvas la integral. NO uses el resultado escrito después de dx como límite.
+El límite inferior es el número pequeño situado DEBAJO del símbolo integral.
+El límite superior es el número situado ENCIMA del símbolo integral.
+Mira con cuidado los dos lugares y conserva exactamente sus cifras y signos.
+Nunca supongas 0 o 1 por defecto. Si un número no se distingue con claridad,
+devuelve una cadena vacía para ese límite y reduce confianza_limites.
+Si no hay números en las posiciones de límites, es_definida=false.
+Devuelve SOLO JSON válido con esta forma:
+{"es_definida":true,"limite_inferior":"2","limite_superior":"1",
+ "confianza_limites":0.98,"lectura_integral":"integral de 2 abajo a 1 arriba de x dx"}
+"""
+    try:
+        imagen = ImageOps.exif_transpose(Image.open(io.BytesIO(bytes_imagen))).convert("RGB")
+        imagen.thumbnail((1800, 1800))
+        buffer = io.BytesIO()
+        imagen.save(buffer, format="JPEG", quality=94, optimize=True)
+        imagen_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
+        payload = {
+            "contents": [{"parts": [
+                {"text": instruccion},
+                {"inline_data": {"mime_type": "image/jpeg", "data": imagen_b64}},
+            ]}],
+            "generationConfig": {"maxOutputTokens": 300, "responseMimeType": "application/json"},
+        }
+        respuesta = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{obtener_modelo_gemini()}:generateContent",
+            headers={"x-goog-api-key": clave}, json=payload, timeout=(15, 90),
+        )
+        if respuesta.status_code != 200:
+            return None
+        datos = respuesta.json()
+        lectura = json.loads(_texto_json_gemini(datos))
+        if not isinstance(lectura, dict):
+            return None
+        definida = lectura.get("es_definida", False)
+        definida = (definida is True) or (str(definida).strip().lower() in {"true", "si", "sí", "1"})
+        inferior = lectura.get("limite_inferior")
+        superior = lectura.get("limite_superior")
+        try:
+            confianza = max(0.0, min(1.0, float(lectura.get("confianza_limites", 0.0))))
+        except (TypeError, ValueError):
+            confianza = 0.0
+        return {
+            "es_definida": definida,
+            "limite_inferior": "" if inferior is None else str(inferior).strip(),
+            "limite_superior": "" if superior is None else str(superior).strip(),
+            "confianza_limites": confianza,
+            "lectura_integral": str(lectura.get("lectura_integral") or "").strip(),
+        }
+    except Exception:
+        # El primer reconocimiento sigue disponible; nunca se debe perder la foto
+        # completa por un fallo temporal de esta comprobación adicional.
+        return None
+
+
+def _anexar_duda(resultado, mensaje):
+    actual = str(resultado.get("duda") or "").strip()
+    resultado["duda"] = (actual + " " + mensaje).strip()
+
+
+def _combinar_limites_integral(resultado, verificacion):
+    """No permite que valores 0/1 predeterminados se conviertan en límites reales."""
+    primero_definida = bool(resultado.get("es_definida"))
+    primero_a = str(resultado.get("limite_inferior") or "").strip()
+    primero_b = str(resultado.get("limite_superior") or "").strip()
+
+    if verificacion is None:
+        if primero_definida or primero_a or primero_b:
+            resultado["es_definida"] = True
+            resultado["limite_inferior"] = ""
+            resultado["limite_superior"] = ""
+            _anexar_duda(resultado, "No se pudieron verificar visualmente los límites. Escríbelos o vuelve a tomar la foto; no se usarán límites predeterminados.")
+        else:
+            resultado["es_definida"] = False
+        return
+
+    verif_definida = verificacion["es_definida"]
+    verif_a = verificacion["limite_inferior"]
+    verif_b = verificacion["limite_superior"]
+    confianza = verificacion["confianza_limites"]
+
+    # Una segunda lectura con buena confianza es la fuente principal para los límites.
+    if verif_definida and verif_a and verif_b and confianza >= 0.70:
+        if (primero_a and primero_b) and (primero_a != verif_a or primero_b != verif_b):
+            _anexar_duda(resultado, f"La primera lectura y la verificación discreparon. Se usaron los límites de la segunda lectura: abajo {verif_a}, arriba {verif_b}.")
+        resultado["es_definida"] = True
+        resultado["limite_inferior"] = verif_a
+        resultado["limite_superior"] = verif_b
+        resultado["confianza_limites"] = confianza
+        resultado["lectura_integral"] = verificacion.get("lectura_integral", "")
+        return
+
+    if verif_definida:
+        # La IA detectó integral definida, pero no pudo leer ambos números con seguridad.
+        resultado["es_definida"] = True
+        resultado["limite_inferior"] = ""
+        resultado["limite_superior"] = ""
+        _anexar_duda(resultado, "Se detectó una integral con límites, pero no se pudieron distinguir ambos números. Revísalos manualmente antes de resolver.")
+        return
+
+    # Si una lectura dice que hay límites y la otra que no, se detiene el cálculo
+    # en vez de elegir silenciosamente o inventar 0 y 1.
+    if primero_definida or primero_a or primero_b:
+        resultado["es_definida"] = True
+        resultado["limite_inferior"] = ""
+        resultado["limite_superior"] = ""
+        _anexar_duda(resultado, "Las dos lecturas no coincidieron sobre los límites de la integral. Confírmalos manualmente; se bloquea el cálculo automático para evitar un resultado incorrecto.")
+    else:
+        resultado["es_definida"] = False
+        resultado["limite_inferior"] = ""
+        resultado["limite_superior"] = ""
+
+
 def pedir_a_la_ia(bytes_imagen):
     """Envía la foto a Gemini y devuelve campos matemáticos estructurados."""
     clave = obtener_clave_gemini()
@@ -443,8 +567,9 @@ def pedir_a_la_ia(bytes_imagen):
         resultado["limite_superior"] = "" if valor_superior is None else str(valor_superior).strip()
         if resultado["limite_inferior"] and resultado["limite_superior"]:
             resultado["es_definida"] = True
-        if resultado["es_definida"] and (not resultado["limite_inferior"] or not resultado["limite_superior"]):
-            resultado["duda"] = (str(resultado.get("duda") or "") + " No se distinguieron los dos límites; revísalos antes de resolver.").strip()
+        # Segunda lectura independiente y enfocada en la posición de los límites.
+        verificacion = verificar_limites_integral(bytes_imagen)
+        _combinar_limites_integral(resultado, verificacion)
     resultado = normalizar_expresion_foto(resultado)
     if resultado["tema"] != "Geometría" and not resultado["expresion"]:
         raise RuntimeError("No pude separar la expresión matemática de la foto. Intenta con una imagen más cercana.")
@@ -608,12 +733,9 @@ def leer_foto():
             if tema == "Integrales":
                 definida = resultado.get("es_definida", False)
                 st.session_state["integral_definida"] = definida
-                if definida:
-                    st.session_state["limite_inferior_integral"] = resultado.get("limite_inferior", "")
-                    st.session_state["limite_superior_integral"] = resultado.get("limite_superior", "")
-                else:
-                    st.session_state["limite_inferior_integral"] = "0"
-                    st.session_state["limite_superior_integral"] = "1"
+                # No rellenar nunca con 0 y 1: solo se muestran límites leídos de la foto.
+                st.session_state["limite_inferior_integral"] = resultado.get("limite_inferior", "") if definida else ""
+                st.session_state["limite_superior_integral"] = resultado.get("limite_superior", "") if definida else ""
         confianza = resultado.get("confianza", 0.0)
         duda = str(resultado.get("duda") or "").strip()
         if confianza < 0.65 or duda:
@@ -929,10 +1051,10 @@ def tema_integrales(texto, definida, limite_a, limite_b, respuesta_indicada=""):
         return
 
     if not str(limite_a).strip() or not str(limite_b).strip():
-        raise ErrorDeEjercicio("Falta uno de los límites. Comprueba el número de abajo y el de arriba en la fotografía.")
+        raise ErrorDeEjercicio("No resolveré esta integral todavía: falta confirmar el límite de abajo o el de arriba. Revisa los dos campos. MateFácil no debe sustituirlos automáticamente por 0 y 1.")
     a, b = leer(limite_a), leer(limite_b)
-    if a.has(zoo) or a.has(nan) or b.has(zoo) or b.has(nan):
-        raise ErrorDeEjercicio("Uno de los límites no es válido.")
+    if a.free_symbols or b.free_symbols or a.has(zoo) or a.has(nan) or b.has(zoo) or b.has(nan) or a in (oo, -oo) or b in (oo, -oo):
+        raise ErrorDeEjercicio("Los límites deben ser números finitos válidos. Revisa el límite inferior y el superior.")
     paso("Antiderivada F:", rf"F({latex(v)}) = {latex(F)}")
     resultado = integrate(f, (v, a, b))
     paso("Evaluamos F(límite superior) − F(límite inferior):",
@@ -1238,15 +1360,15 @@ elif tema == "Derivadas":
                            key="orden_derivada")
     op["punto"] = st.text_input("Evaluar la derivada en x = (opcional)", key="punto_derivada")
 elif tema == "Integrales":
-    st.caption("Si la integral tiene límites, el inferior es el que aparece abajo y el superior el que aparece arriba.")
+    st.caption("El límite inferior es el número que aparece DEBAJO de ∫; el superior es el que aparece ENCIMA. Si la foto no los reconoce con seguridad, los campos quedarán vacíos: no se inventan valores.")
     if "integral_definida" not in st.session_state:
         st.session_state["integral_definida"] = False
     op["definida"] = st.checkbox("Integral definida (con límites)", key="integral_definida")
     if op["definida"]:
         if "limite_inferior_integral" not in st.session_state:
-            st.session_state["limite_inferior_integral"] = "0"
+            st.session_state["limite_inferior_integral"] = ""
         if "limite_superior_integral" not in st.session_state:
-            st.session_state["limite_superior_integral"] = "1"
+            st.session_state["limite_superior_integral"] = ""
         col1, col2 = st.columns(2)
         op["a"] = col1.text_input("Límite inferior (abajo)", key="limite_inferior_integral")
         op["b"] = col2.text_input("Límite superior (arriba)", key="limite_superior_integral")
@@ -1293,7 +1415,7 @@ if st.button("Resolver", type="primary"):
             elif tema == "Derivadas":
                 tema_derivadas(ejercicio, op["orden"], op["punto"])
             elif tema == "Integrales":
-                tema_integrales(ejercicio, op["definida"], op.get("a", "0"), op.get("b", "1"), respuesta_foto)
+                tema_integrales(ejercicio, op["definida"], op.get("a", ""), op.get("b", ""), respuesta_foto)
             elif tema == "Cálculo (límites)":
                 tema_limites(ejercicio, op["punto"], op["lado"])
             elif tema == "Trigonometría":
