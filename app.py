@@ -119,8 +119,9 @@ def limpiar(texto):
 def leer(texto, evaluar=True):
     """Convierte un texto como '3x^2 + 1' en una expresión de SymPy."""
     t = limpiar(texto)
-    # Elimina encabezados accidentales que a veces devuelve el OCR.
-    t = re.sub(r"^\s*(?:write|answer|exercise|transcription)\s*[:：-]?\s*", "", t)
+    # Gemini a veces antepone una palabra o frase al texto reconocido.
+    t = re.sub(r"^\s*(?:write|answer|exercise|transcription|respuesta|ejercicio)\s*[:：-]?\s*", "", t)
+    t = re.sub(r"^\s*(?:the\s+)?(?:integral|exercise)\s+(?:is|of)\s+", "", t)
     if len(t) > 200:
         raise ErrorDeEjercicio("El ejercicio es demasiado largo.")
     if "=" in t:
@@ -226,17 +227,17 @@ def pedir_a_la_ia(bytes_imagen):
     imagen_b64 = base64.b64encode(buffer.getvalue()).decode("ascii")
 
     instruccion = (
-        "Lee la imagen y devuelve ÚNICAMENTE el ejercicio matemático, sin explicaciones, "
-        "sin frases introductorias, sin inglés, sin Markdown y sin la palabra 'write'. "
-        "Usa texto plano: potencias con ^, multiplicación con *, división con /, "
-        "raíces como sqrt(...), y fracciones como (numerador)/(denominador). "
-        "No escribas comandos LaTeX ni símbolos decorativos. "
-        "Si la imagen contiene una integral, devuelve solamente la función que se integra "
-        "(por ejemplo, para integral de x dx devuelve x); no incluyas el símbolo integral "
-        "ni dx, porque la aplicación permite elegir los límites aparte. "
-        "Si contiene una ecuación, conserva el signo =. Si son datos estadísticos, "
-        "sepáralos con comas. Si hay varios ejercicios, transcribe solo el primero. "
-        "Si no puedes leerlo, responde exactamente NO_RECONOCIDO."
+        "Actúa únicamente como lector de ejercicios matemáticos escritos a mano o impresos. "
+        "Transcribe el ejercicio más destacado y devuelve SOLO su contenido matemático; "
+        "no agregues frases, instrucciones, explicaciones, traducciones ni la palabra write. "
+        "No resuelvas el ejercicio. Usa texto plano: potencias con ^, multiplicación con *, "
+        "división con /, raíces como sqrt(...), y fracciones como (numerador)/(denominador). "
+        "No uses LaTeX, Markdown, corchetes ni signos [?]. "
+        "IMPORTANTE PARA INTEGRALES: conserva los límites si aparecen. Escribe una integral "
+        "definida exactamente así: INTEGRAL[inferior=2;superior=1;funcion=x]. "
+        "Si no tiene límites, escribe solo la función integranda, por ejemplo x^2+3x. "
+        "Para derivadas, ecuaciones y demás ejercicios, conserva todos los números y signos. "
+        "Si no puedes distinguir un dato, responde exactamente NO_RECONOCIDO."
     )
     payload = {
         "contents": [{
@@ -276,20 +277,23 @@ def pedir_a_la_ia(bytes_imagen):
     except (ValueError, KeyError, IndexError, TypeError) as error:
         raise RuntimeError("Gemini respondió, pero no pude leer la transcripción. Intenta con otra foto.") from error
 
-    texto = re.sub(r"^\s*```(?:text|python)?\s*|\s*```$", "", texto, flags=re.IGNORECASE).strip()
-    # Algunas respuestas del modelo agregan encabezados como "Write:" o "The answer is".
-    texto = re.sub(
-        r"(?is)^\s*(?:(?:write|answer|exercise|transcription)\s*[:：-]?|"
-        r"(?:the\s+)?(?:answer|expression|exercise)\s+is\s*[:：-]?)\s*",
-        "", texto,
-    ).strip()
-    # Conserva la primera línea: el modelo debe entregar una sola expresión.
-    texto = texto.splitlines()[0].strip() if texto else ""
-    if texto.upper() == "NO_RECONOCIDO":
-        raise RuntimeError("No pude leer bien el ejercicio. Toma otra foto más clara y procura que se vea completo.")
+    texto = re.sub(r"^\s*```(?:text|python)?\s*|\s*```$", "", texto).strip()
     if not texto:
         raise RuntimeError("No pude reconocer el ejercicio. Intenta con una foto más clara y recortada.")
     return texto
+
+
+def interpretar_integral_foto(texto):
+    """Extrae los límites y la función si Gemini reconoce una integral definida."""
+    patron = r"INTEGRAL\s*\[\s*inferior\s*=\s*([^;]+)\s*;\s*superior\s*=\s*([^;]+)\s*;\s*funcion\s*=\s*(.+?)\s*\]"
+    coincidencia = re.fullmatch(patron, texto.strip(), flags=re.IGNORECASE)
+    if not coincidencia:
+        return texto.strip()
+    inferior, superior, funcion = [parte.strip() for parte in coincidencia.groups()]
+    st.session_state["foto_integral_definida"] = True
+    st.session_state["foto_integral_inferior"] = inferior
+    st.session_state["foto_integral_superior"] = superior
+    return funcion
 
 
 def leer_foto():
@@ -305,6 +309,9 @@ def leer_foto():
     try:
         with st.spinner("MateFácil está leyendo la imagen con IA en la nube..."):
             transcripcion = pedir_a_la_ia(imagen.getvalue())
+        if transcripcion.strip().upper() == "NO_RECONOCIDO":
+            raise RuntimeError("No pude distinguir el ejercicio. Intenta con una foto más cercana, derecha y bien iluminada.")
+        transcripcion = interpretar_integral_foto(transcripcion)
         st.session_state["ejercicio"] = transcripcion
         st.session_state["aviso_foto"] = (
             "success",
@@ -837,11 +844,15 @@ elif tema == "Derivadas":
                            format_func=lambda n: {1: "Primera", 2: "Segunda", 3: "Tercera"}[n])
     op["punto"] = st.text_input("Evaluar la derivada en x = (opcional)")
 elif tema == "Integrales":
-    op["definida"] = st.checkbox("Integral definida (con límites)")
+    st.caption("Para una integral definida, activa la casilla y revisa los límites. El inferior es el de abajo y el superior es el de arriba.")
+    definida_foto = bool(st.session_state.get("foto_integral_definida", False))
+    op["definida"] = st.checkbox("Integral definida (con límites)", value=definida_foto)
     if op["definida"]:
         col1, col2 = st.columns(2)
-        op["a"] = col1.text_input("Límite inferior", "0")
-        op["b"] = col2.text_input("Límite superior", "1")
+        inferior_foto = st.session_state.get("foto_integral_inferior", "0")
+        superior_foto = st.session_state.get("foto_integral_superior", "1")
+        op["a"] = col1.text_input("Límite inferior", inferior_foto, key="limite_inferior_integral")
+        op["b"] = col2.text_input("Límite superior", superior_foto, key="limite_superior_integral")
 elif tema == "Cálculo (límites)":
     op["punto"] = st.text_input("x tiende a (usa oo para infinito)", "0")
     op["lado"] = st.radio("Acercándose desde", ["Ambos lados", "Izquierda", "Derecha"], horizontal=True)
